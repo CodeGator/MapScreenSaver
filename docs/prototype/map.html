@@ -1,0 +1,1342 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>The Living Map</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #000; }
+  canvas { display: block; width: 100%; height: 100%; }
+  body.idle { cursor: none; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+"use strict";
+const params = new URLSearchParams(location.search);
+const INK = "#3b2f22", RED = "#8c3526", PAPER = "#e7dabb";
+const SERIF = '"Palatino Linotype", "Book Antiqua", Georgia, serif';
+const INK_MS = 2600;            // time taken to draw a new feature
+
+const view = document.getElementById("c"), ctx = view.getContext("2d");
+const base = document.createElement("canvas"), bctx = base.getContext("2d");
+
+// each county is shown for a while, then the screen goes black and a new one is surveyed
+let life = Math.max(.2, Number(params.get("minutes")) || 15) * 60;   // seconds
+const FADE = 4, DARK = 2;
+let age = 0, corner = Math.floor(Math.random() * 4);
+
+// ---------------------------------------------------------------- randomness
+let seed;
+function rand() {
+  seed = (seed + 0x6D2B79F5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+}
+const between = (a, b) => a + rand() * (b - a);
+const pick = list => list[Math.floor(rand() * list.length)];
+
+function makeNoise() {
+  const t = Array.from({ length: 4096 }, rand);
+  const at = (x, y) => t[((x & 63) + (y & 63) * 64)];
+  const smooth = (x, y) => {
+    const xi = Math.floor(x), yi = Math.floor(y), fx = x - xi, fy = y - yi;
+    const u = fx * fx * (3 - 2 * fx), v = fy * fy * (3 - 2 * fy);
+    return (at(xi, yi) * (1 - u) + at(xi + 1, yi) * u) * (1 - v) + (at(xi, yi + 1) * (1 - u) + at(xi + 1, yi + 1) * u) * v;
+  };
+  return (x, y) => smooth(x, y) * .55 + smooth(x * 2.1 + 17, y * 2.1) * .27 + smooth(x * 4.3, y * 4.3 + 31) * .12 + smooth(x * 9, y * 9) * .06;
+}
+
+// ---------------------------------------------------------------- world state
+let W, H, DPR, U, C, COLS, ROWS, N;
+let elev, sea, seaDist, down, forest, wet;
+let realms, owner, nextRealm, repainted, wars, focus, nextEvent, nextRoad, nextRiver, lastNews, rivers, towns, roads, marks, ghosts, notes, year, noise, woods, usedNames, frameBox;
+let now = performance.now(), inkAt = 0, paused = false, speed = 1;
+
+const idx = (x, y) => y * COLS + x;
+const cellOf = (x, y) => idx(Math.max(0, Math.min(COLS - 1, Math.floor(x / C))), Math.max(0, Math.min(ROWS - 1, Math.floor(y / C))));
+const cx = i => (i % COLS + .5) * C, cy = i => (Math.floor(i / COLS) + .5) * C;
+const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+function around(i, fn) {
+  const x = i % COLS, y = Math.floor(i / COLS);
+  for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+    if ((dx || dy) && x + dx >= 0 && x + dx < COLS && y + dy >= 0 && y + dy < ROWS) fn(idx(x + dx, y + dy), dx && dy ? 1.414 : 1);
+  }
+}
+
+class Heap {
+  constructor() { this.a = []; }
+  push(k, v) {
+    const a = this.a; let i = a.length; a.push([k, v]);
+    while (i) { const p = (i - 1) >> 1; if (a[p][0] <= k) break; a[i] = a[p]; a[p] = [k, v]; i = p; }
+  }
+  pop() {
+    const a = this.a, top = a[0], last = a.pop();
+    if (a.length) {
+      let i = 0;
+      for (;;) {
+        let j = 2 * i + 1; if (j >= a.length) break;
+        if (j + 1 < a.length && a[j + 1][0] < a[j][0]) j++;
+        if (a[j][0] >= last[0]) break;
+        a[i] = a[j]; i = j;
+      }
+      a[i] = last;
+    }
+    return top;
+  }
+  get size() { return this.a.length; }
+}
+
+// ---------------------------------------------------------------- geography
+function makeLand() {
+  noise = makeNoise(); woods = makeNoise();
+  const side = Math.floor(rand() * 4);
+  elev = new Float32Array(N); sea = new Uint8Array(N); seaDist = new Float64Array(N).fill(1e9);
+  for (let i = 0; i < N; i++) {
+    const nx = cx(i) / W, ny = cy(i) / H;
+    const inland = [nx, 1 - nx, ny, 1 - ny][side];
+    const s = 4.2 / Math.max(W, H);
+    elev[i] = (noise(cx(i) * s, cy(i) * s) - .5) * 1.5 + (inland - .36) * .72;
+    sea[i] = elev[i] < 0 ? 1 : 0;
+  }
+  // distance from shore, for the engraver's water lines
+  const q = new Heap();
+  for (let i = 0; i < N; i++) if (!sea[i]) { seaDist[i] = 0; q.push(0, i); }
+  while (q.size) {
+    const [d, i] = q.pop(); if (d > seaDist[i]) continue;
+    around(i, (j, w) => { if (d + w < seaDist[j]) { seaDist[j] = d + w; q.push(d + w, j); } });
+  }
+  // every land cell drains to the sea: flood uphill from the coast
+  down = new Int32Array(N).fill(-1);
+  const seen = new Uint8Array(N), f = new Heap();
+  for (let i = 0; i < N; i++) if (sea[i]) { seen[i] = 1; f.push(elev[i], i); }
+  while (f.size) {
+    const [level, i] = f.pop();
+    around(i, j => {
+      if (seen[j]) return;
+      seen[j] = 1; down[j] = i;
+      f.push(Math.max(level, elev[j]) + rand() * .012, j);
+    });
+  }
+}
+
+function chaikin(p, times) {
+  for (let t = 0; t < times; t++) {
+    const out = [p[0]];
+    for (let i = 0; i < p.length - 1; i++) {
+      const a = p[i], b = p[i + 1];
+      out.push({ x: a.x * .75 + b.x * .25, y: a.y * .75 + b.y * .25 }, { x: a.x * .25 + b.x * .75, y: a.y * .25 + b.y * .75 });
+    }
+    out.push(p[p.length - 1]); p = out;
+  }
+  return p;
+}
+
+function makeRivers() {
+  rivers = []; wet = new Uint8Array(N);
+  const sources = [];
+  for (let i = 0; i < N; i++) if (!sea[i]) sources.push(i);
+  sources.sort((a, b) => elev[b] - elev[a]);
+  const heads = [];
+  for (const s of sources) {
+    if (rivers.length >= 5) break;
+    if (heads.some(h => Math.hypot(cx(h) - cx(s), cy(h) - cy(s)) < Math.min(W, H) * .28)) continue;
+    const path = [];
+    let i = s, joined = false;
+    while (i >= 0) {
+      path.push({ x: cx(i), y: cy(i) });
+      if (sea[i]) break;
+      if (wet[i]) { joined = true; break; }
+      i = down[i];
+    }
+    if (path.length < 14) continue;
+    heads.push(s);
+    const coarse = path.filter((_, k) => k % 3 === 0 || k === path.length - 1);
+    const line = chaikin(coarse, 3);
+    for (const p of line) if (!sea[cellOf(p.x, p.y)]) wet[cellOf(p.x, p.y)] = 1;
+    rivers.push({ path: line, joined, name: newName("river") });
+  }
+}
+
+function markWet() {
+  wet.fill(0);
+  for (const r of rivers) for (const p of r.path) if (!sea[cellOf(p.x, p.y)]) wet[cellOf(p.x, p.y)] = 1;
+}
+
+// ---------------------------------------------------------------- names
+const HEADS = ["Ald", "Ash", "Bram", "Cald", "Dun", "Elm", "Fair", "Gren", "Hal", "Kes", "Lang", "Mar", "Nor", "Oak",
+               "Pen", "Rav", "Stan", "Thorn", "Wey", "Wil", "Crow", "Ember", "Fen", "Harl", "Mill", "Sel"];
+const TAILS = ["ford", "by", "ham", "ton", "wick", "stead", "bury", "den", "mere", "holt", "combe", "well", "field", "worth"];
+function newName(kind) {
+  for (let t = 0; t < 40; t++) {
+    let name = pick(HEADS) + pick(TAILS);
+    if (kind === "river") name = "R. " + pick(HEADS) + pick(["en", "a", "er", "ow", "el"]);
+    if (!usedNames.has(name)) { usedNames.add(name); return name; }
+  }
+  return "Newton";
+}
+const SHIPS = ["Mary Anne", "Providence", "Sea Hart", "Endeavour", "Constance", "Black Swan", "Good Intent", "Falcon", "Margaret"];
+
+// ---------------------------------------------------------------- settlement and roads
+const inked = (extra) => ({ at: Math.max(now, inkAt), ...extra });
+function note(text) { lastNews = year; notes.push({ text: stamp() + text, at: now }); }
+const free = (x, y) => x > U * 3 && x < W - U * 3 && y > U * 3 && y < H - U * 4 &&
+  !frameBox.some(b => x > b.x - U * 2 && x < b.x + b.w + U * 2 && y > b.y - U && y < b.y + b.h + U);
+
+function foundTown() {
+  let best = null, score = -1e9;
+  for (let t = 0; t < 250; t++) {
+    const i = Math.floor(rand() * N), x = cx(i), y = cy(i);
+    if (sea[i] || wet[i] || !free(x, y) || elev[i] > .42) continue;
+    const near = Math.min(...towns.map(o => Math.hypot(o.x - x, o.y - y)), 1e9);
+    if (near < U * 11 || marks.some(m => Math.hypot(m.x - x, m.y - y) < U * 4)) continue;
+    let water = 0;
+    around(i, j => around(j, k => { if (wet[k]) water += .5; if (sea[k]) water += .15; }));
+    const s = Math.min(water, 5) - elev[i] * 6 + rand() * 5 - (near > U * 40 ? 2 : 0);
+    if (s > score) { score = s; best = { x, y }; }
+  }
+  if (!best) return;
+  const town = inked({ ...best, name: newName(), size: 1, born: year, dead: 0 });
+  towns.push(town);
+  clearAround(town, U * 3.5);
+  note(`A settlement is made at ${town.name}.`);
+  link(town);
+}
+
+// someone comes upon the ruins, gives the place a new name and tries again
+function resettle() {
+  const ruins = towns.filter(t => t.dead && year - t.dead > 30 && !wet[cellOf(t.x, t.y)]);
+  if (!ruins.length || living_().length >= 12) return false;
+  const t = pick(ruins), was = t.name;
+  const stem = was.replace(/^(New|Old|Little) /, "");
+  const fresh = rand() < .3 && !usedNames.has("New " + stem) ? "New " + stem : newName();
+  usedNames.add(fresh);
+  Object.assign(t, { name: fresh, former: was, dead: 0, size: 1, born: year, at: Math.max(now, inkAt) });
+  clearAround(t, U * 3.5);
+  note(`The ruins of ${was} are found again, and settled as ${fresh}.`);
+  link(t);
+  return true;
+}
+
+function route(a, b, avoid) {
+  const start = cellOf(a.x, a.y), goal = cellOf(b.x, b.y);
+  const cost = new Float64Array(N).fill(1e9), from = new Int32Array(N).fill(-1), q = new Heap();
+  const onRoad = new Uint8Array(N);
+  for (const r of roads) if (!r.gone) for (const i of r.cells) onRoad[i] = 1;
+  cost[start] = 0; q.push(0, start);
+  const gx = goal % COLS, gy = Math.floor(goal / COLS);
+  while (q.size) {
+    const [, i] = q.pop();
+    if (i === goal) break;
+    around(i, (j, w) => {
+      if (sea[j]) return;
+      const covered = frameBox.some(b => cx(j) > b.x - U && cx(j) < b.x + b.w + U && cy(j) > b.y - U && cy(j) < b.y + b.h + U * 3);
+      let c = (covered ? 40 : 0) + 1 + Math.abs(elev[j] - elev[i]) * 45 + Math.max(0, elev[j] - .25) * 14 + forest[j] * .8 + (wet[j] ? 5 : 0);
+      c += woods(cx(j) / 37, cy(j) / 37) * 1.4;
+      if (onRoad[j]) c *= .45;
+      if (avoid && avoid.has(j)) c += 3;
+      const total = cost[i] + c * w;
+      if (total < cost[j]) {
+        cost[j] = total; from[j] = i;
+        q.push(total + Math.hypot(j % COLS - gx, Math.floor(j / COLS) - gy) * .5, j);
+      }
+    });
+  }
+  if (from[goal] < 0) return null;
+  const cells = [];
+  for (let i = goal; i >= 0; i = from[i]) cells.push(i);
+  cells.reverse();
+  const pts = cells.filter((_, k) => k % 3 === 0 || k === cells.length - 1).map(i => ({ x: cx(i), y: cy(i) }));
+  pts[0] = { x: a.x, y: a.y }; pts[pts.length - 1] = { x: b.x, y: b.y };
+  return { cells, path: chaikin(pts, 3) };
+}
+
+function link(town) {
+  const others = towns.filter(o => o !== town && !o.dead).sort((a, b) => dist(a, town) - dist(b, town));
+  for (const other of others.slice(0, others.length > 3 && rand() < .4 ? 2 : 1)) {
+    const r = route(town, other);
+    if (r) roads.push(inked({ ...r, a: town, b: other, gone: 0 }));
+  }
+}
+
+function moveRoad() {
+  const live = roads.filter(r => !r.gone && r.cells.length > 10);
+  while (live.length) {
+    const old = live.splice(Math.floor(rand() * live.length), 1)[0];
+    old.gone = now;
+    const r = route(old.a, old.b, new Set(old.cells.slice(3, -3)));
+    const kept = r ? r.cells.filter(c => old.cells.includes(c)).length / r.cells.length : 1;
+    if (kept > .7 || r.cells.length > old.cells.length * 1.8) { old.gone = 0; continue; }
+    roads.push(inked({ ...r, a: old.a, b: old.b, gone: 0 }));
+    note(`The road from ${old.a.name} to ${old.b.name} now goes another way.`);
+    return true;
+  }
+  return false;
+}
+
+function shiftRiver() {
+  for (let tries = 0; tries < 30; tries++) {
+    const r = pick(rivers);
+    if (!r || r.path.length < 48) continue;
+    const len = Math.floor(between(24, Math.min(80, r.path.length - 16)));
+    const i = Math.floor(between(6, r.path.length - len - 6));
+    const a = r.path[i], b = r.path[i + len], d = dist(a, b) || 1;
+    const nx = -(b.y - a.y) / d, ny = (b.x - a.x) / d, amp = between(2, 3.6) * U * (rand() < .5 ? -1 : 1);
+    const next = r.path.slice(i, i + len + 1).map((p, k) => {
+      const s = Math.sin(Math.PI * k / len);
+      return { x: p.x + nx * amp * s * s, y: p.y + ny * amp * s * s };
+    });
+    if (next.some(p => sea[cellOf(p.x, p.y)] && !sea[cellOf(a.x, a.y)] || !free(p.x, p.y) ||
+                       towns.some(t => !t.dead && dist(t, p) < U * 2.2))) continue;
+    ghosts.push({ path: r.path.slice(i, i + len + 1), at: now });
+    ghosts = ghosts.slice(-6);
+    r.path.splice(i, len + 1, ...next);
+    markWet();
+    for (const p of next) forest[cellOf(p.x, p.y)] = 0;
+    note(`The ${r.name} has taken a new course.`);
+    return true;
+  }
+  return false;
+}
+
+// ---------------------------------------------------------------- wars and monsters
+const WARLORDS = ["Grushnak", "Uzgash", "Mokrul", "Snagur", "Borzag", "Ghul the Lame", "Varkuk", "Three-Tooth"];
+const DRAGONS = ["Skarn", "Old Cinder", "Vhaskaryn", "the Red Widow"];
+const living_ = () => towns.filter(t => !t.dead);
+
+// orcs come down out of the hills, or in from beyond the edge of the sheet
+function startInvasion() {
+  const targets = living_();
+  if (targets.length < 3) return false;
+  for (let tries = 0; tries < 60; tries++) {
+    const town = pick(targets);
+    const i = Math.floor(rand() * N), x = cx(i), y = cy(i);
+    const edge = x < U * 12 || x > W - U * 12 || y < U * 12 || y > H - U * 12;
+    if (sea[i] || !free(x, y) || (elev[i] < .42 && !(edge && tries > 30))) continue;
+    if (Math.hypot(town.x - x, town.y - y) < U * 30) continue;
+    const r = route({ x, y }, town);
+    if (!r) continue;
+    const chief = pick(WARLORDS);
+    begin({ kind: "orcs", from: { x, y }, town, path: r.path, chief, seconds: 20, month: 2, months: 5,
+            title: `The host of ${chief} marches upon ${town.name}` });
+    return true;
+  }
+  return false;
+}
+
+function startDragon() {
+  const targets = living_();
+  let lair = marks.find(m => m.kind === "lair");
+  if (!lair) {
+    const p = spot(i => !sea[i] && elev[i] > .42);
+    if (!p) return false;
+    mark("lair", p.x, p.y, `Lair of ${pick(DRAGONS)}`);
+    lair = marks[marks.length - 1];
+    note("Something stirs beneath the mountains.");
+  }
+  if (!targets.length) return false;
+  const town = pick(targets), from = { x: lair.x, y: lair.y };
+  const mx = (from.x + town.x) / 2 - (town.y - from.y) * .25, my = (from.y + town.y) / 2 + (town.x - from.x) * .25;
+  const path = Array.from({ length: 61 }, (_, k) => {
+    const s = k / 60, q = 1 - s;
+    return { x: q * q * from.x + 2 * q * s * mx + s * s * town.x, y: q * q * from.y + 2 * q * s * my + s * s * town.y };
+  });
+  const beast = lair.label.slice(8);
+  begin({ kind: "dragon", from, town, path, name: beast, seconds: 13, month: 6, months: 2,
+          title: `The dragon ${beast} takes wing toward ${town.name}` });
+  return true;
+}
+
+function ruin(town, loss) {
+  town.size -= loss; town.at = now;
+  if (town.size > 0) return false;
+  town.size = 1; town.dead = year;
+  for (const r of roads) if (!r.gone && (r.a === town || r.b === town)) r.gone = now;
+  return true;
+}
+
+function settleWar(w) {
+  const t = w.town, end = w.path[Math.max(0, w.path.length - 14)];
+  w.done = now;
+  if (t.dead) { note(`The raiders find ${t.name} already empty.`); return; }
+  if (w.kind === "dragon") {
+    clearAround(t, U * 8);
+    ruin(t, 2);
+    mark("fire", end.x, end.y, `Burning of ${t.name}, ${year}`);
+    note(`${t.name} is burned by ${w.name}.`);
+  } else if (rand() < .25 + t.size * .14) {
+    mark("battle", end.x, end.y, `Orcs routed, ${year}`);
+    note(`${w.chief} is routed before the walls of ${t.name}!`);
+    if (!marks.some(m => m.kind === "fort" && Math.hypot(m.x - t.x, m.y - t.y) < U * 14)) {
+      const p = spot(i => !sea[i] && !wet[i] && Math.hypot(cx(i) - t.x, cy(i) - t.y) < U * 14);
+      if (p) mark("fort", p.x, p.y, `Fort ${t.name}`);
+    }
+  } else {
+    let loss = 1 + (rand() < .4);
+    if (t.size - loss < 1 && rand() < .65) { loss = t.size - 1; clearAround(t, U * 2); }  // the village rebuilds
+    const lost = ruin(t, loss);
+    mark("battle", end.x, end.y, `Sack of ${t.name}, ${year}`);
+    note(lost ? `${t.name} is put to the torch and left empty.` : `${t.name} is sacked by the orcs.`);
+  }
+}
+
+function plague() {
+  const t = pick(living_().filter(o => o.size > 1));
+  if (!t) return;
+  ruin(t, 1);
+  mark("plague", t.x - U * 4, t.y - U * 3, `Plague, ${year}`);
+  note(`A pestilence visits ${t.name}.`);
+}
+
+const MONTHS = ["Deepwinter", "Thawmonth", "Seedtide", "Rainmoot", "Blossomtide", "Highsun",
+                "Goldentide", "Harvestmoot", "Leaffall", "Mistmonth", "Frostfall", "Longnight"];
+// each map reckons its years from something different
+const CALENDARS = [
+  { age: "of the Third Age", short: "T.A." }, { age: "since the Sundering", short: "S.S." },
+  { age: "of the Iron Crown", short: "I.C." }, { age: "after the Dragonfall", short: "A.D.F." },
+  { age: "of the Elder Reckoning", short: "E.R." }, { age: "since the Long Night", short: "L.N." },
+];
+let calendar = CALENDARS[0];
+const stamp = () => `${year} ${calendar.short} `;
+const along = w => w.done ? w.stop : Math.min(w.stop, w.t / w.seconds);
+const monthOf = w => MONTHS[Math.min(11, w.month + Math.floor(w.months * Math.min(w.stop, w.t / w.seconds)))];
+
+function begin(event) {
+  focus = { t: 0, done: 0, stop: 1, result: "", ...event };
+  wars.push(focus);
+  lastNews = year;
+  notes = [];
+}
+
+// ships put out from a coastal town, bound for another or for lands off the sheet
+function seaRoute(from, to) {
+  const cost = new Float64Array(N).fill(1e9), back = new Int32Array(N).fill(-1), q = new Heap();
+  cost[from] = 0; q.push(0, from);
+  while (q.size) {
+    const [d, i] = q.pop();
+    if (i === to) break;
+    if (d > cost[i]) continue;
+    around(i, (j, w) => {
+      if (!sea[j]) return;
+      const covered = frameBox.some(b => cx(j) > b.x - U && cx(j) < b.x + b.w + U && cy(j) > b.y - U && cy(j) < b.y + b.h + U * 3);
+      const total = d + w * ((seaDist[j] < 3 ? 3 : 1) + (covered ? 40 : 0));
+      if (total < cost[j]) { cost[j] = total; back[j] = i; q.push(total, j); }
+    });
+  }
+  if (back[to] < 0) return null;
+  const cells = [];
+  for (let i = to; i >= 0; i = back[i]) cells.push(i);
+  cells.reverse();
+  return chaikin(cells.filter((_, k) => k % 3 === 0 || k === cells.length - 1).map(i => ({ x: cx(i), y: cy(i) })), 3);
+}
+
+function harbour(town) {
+  let best = -1, near = U * 5;
+  for (let i = 0; i < N; i++) {
+    if (!sea[i]) continue;
+    const d = Math.hypot(cx(i) - town.x, cy(i) - town.y);
+    if (d < near) { near = d; best = i; }
+  }
+  return best;
+}
+
+function startVoyage() {
+  const ports = living_().map(t => ({ t, i: harbour(t) })).filter(p => p.i >= 0);
+  if (!ports.length) return false;
+  const offing = [];
+  for (let i = 0; i < N; i += 3) {
+    const x = cx(i), y = cy(i);
+    if (sea[i] && (x < U * 3 || x > W - U * 3 || y < U * 3 || y > H - U * 3)) offing.push(i);
+  }
+  for (let tries = 0; tries < 12; tries++) {
+    const a = pick(ports);
+    const others = ports.filter(p => p !== a && dist(p.t, a.t) > U * 30);
+    const b = others.length && (rand() < .6 || !offing.length) ? pick(others) : null;
+    if (!b && !offing.length) continue;
+    const path = seaRoute(a.i, b ? b.i : pick(offing));
+    if (!path || path.length < 40) continue;
+    const ship = pick(SHIPS), lost = rand() < .25;
+    begin({ kind: "voyage", town: a.t, dest: b && b.t, path, name: ship, lost, stop: lost ? between(.4, .8) : 1,
+            seconds: Math.max(14, Math.min(24, path.length / 12)), month: 3, months: 4,
+            title: `The ${ship} sets sail from ${a.t.name}${b ? ` for ${b.t.name}` : " for distant lands"}` });
+    return true;
+  }
+  return false;
+}
+
+function settleVoyage(w) {
+  w.done = now;
+  const p = w.path[Math.max(0, Math.ceil(w.path.length * w.stop) - 1)];
+  if (w.lost) {
+    mark("wreck", p.x, p.y, `Wreck of the ${w.name}, ${year}`);
+    note(`The ${w.name} founders, and is lost with all hands.`);
+  } else if (w.dest) {
+    if (w.dest.size < 3 && rand() < .5) { w.dest.size++; w.dest.at = now; }
+    note(`The ${w.name} makes port at ${w.dest.name}.`);
+  } else note(`The ${w.name} passes beyond the edge of the map.`);
+}
+
+function finish() {
+  const w = focus;
+  if (w.kind === "voyage") settleVoyage(w); else settleWar(w);
+  w.result = notes.length ? notes[notes.length - 1].text.slice(stamp().length) : w.title;
+  notes = [];
+}
+
+// run the event, hold on its outcome for a moment, then let the years flow again
+function stepFocus(dt) {
+  focus.t += dt;
+  if (!focus.done && focus.t >= focus.seconds * focus.stop) finish();
+  if (focus.done && focus.t >= focus.seconds * focus.stop + 6) { focus = null; lastNews = year; }
+}
+
+function conflicts() {
+  wars = wars.filter(w => !w.done || now - w.done < 25000);
+  // no more than one slow spell every minute and a half or so
+  if (year >= nextEvent && !focus) {
+    const roll = rand();
+    const began = (roll < .35 && startVoyage()) || (roll < .8 ? startInvasion() : startDragon());
+    if (began) nextEvent = year + Math.floor(between(70, 110));
+  }
+  if (rand() < .004) plague();
+}
+
+function drawWars() {
+  for (const w of wars) {
+    const p = along(w);
+    const fade = w.done ? Math.max(0, 1 - (now - w.done) / 25000) : 1;
+    const n = Math.max(2, Math.ceil(w.path.length * p)), head = w.path[n - 1], tail = w.path[Math.max(0, n - 5)];
+    ctx.save();
+    ctx.globalAlpha = .85 * fade;
+    ctx.strokeStyle = ctx.fillStyle = w.kind === "orcs" ? "#4f1c14" : "#8c3526";
+    ctx.lineCap = ctx.lineJoin = "round";
+    if (w.kind === "orcs") {
+      ctx.lineWidth = U * .6; ctx.setLineDash([U * 1.6, U * .8]); line(ctx, w.path, n); ctx.setLineDash([]);
+      // the war camp they set out from
+      ctx.lineWidth = 1;
+      for (const [dx, dy] of [[-1.6, .2], [0, -.6], [1.6, .4]]) {
+        const x = w.from.x + dx * U, y = w.from.y + dy * U;
+        ctx.beginPath(); ctx.moveTo(x - U, y + U * .6); ctx.lineTo(x, y - U); ctx.lineTo(x + U, y + U * .6); ctx.closePath(); ctx.fill();
+      }
+    } else {
+      if (w.kind === "voyage") ctx.strokeStyle = INK;
+      ctx.lineWidth = 1.4; ctx.setLineDash([2, 5]); line(ctx, w.path, n); ctx.setLineDash([]);
+    }
+    const a = Math.atan2(head.y - tail.y, head.x - tail.x);
+    ctx.translate(head.x, head.y);
+    if (!w.done) {
+      if (w.kind === "orcs") {
+        ctx.save(); ctx.rotate(a);
+        ctx.beginPath(); ctx.moveTo(U * 1.5, 0); ctx.lineTo(-U * .5, -U); ctx.lineTo(-U * .5, U); ctx.closePath(); ctx.fill();
+        ctx.restore();
+        ctx.strokeStyle = INK; ctx.lineWidth = 1.4;
+        line(ctx, [{ x: 0, y: 0 }, { x: 0, y: -U * 3.4 }]);
+        const wave = Math.sin(now / 260) * U * .25;
+        ctx.fillStyle = "#1d1712";
+        ctx.beginPath(); ctx.moveTo(0, -U * 3.4); ctx.lineTo(U * 2.2, -U * 2.9 + wave); ctx.lineTo(0, -U * 2); ctx.closePath(); ctx.fill();
+      } else if (w.kind === "voyage") {
+        const s = U * 1.25;
+        ctx.translate(0, Math.sin(now / 420) * U * .18);
+        if (Math.cos(a) < 0) ctx.scale(-1, 1);
+        ctx.fillStyle = INK; ctx.strokeStyle = INK; ctx.lineWidth = 1.1;
+        ctx.beginPath(); ctx.moveTo(-s * 1.5, -s * .2); ctx.lineTo(s * 1.6, -s * .3); ctx.lineTo(s * .9, s * .55); ctx.lineTo(-s, s * .55); ctx.closePath(); ctx.fill();
+        for (const [x, top] of [[-s * .65, -s * 1.7], [s * .45, -s * 2.2]]) {
+          line(ctx, [{ x, y: -s * .2 }, { x, y: top - s * .2 }]);
+          ctx.fillStyle = PAPER; ctx.beginPath(); ctx.moveTo(x, top); ctx.quadraticCurveTo(x + s * 1.1, (top - s * .45) / 2, x, -s * .5); ctx.closePath(); ctx.fill(); ctx.stroke();
+        }
+      } else {
+        const flap = Math.sin(now / 220), s = U * 1.3;
+        if (Math.cos(a) < 0) ctx.scale(-1, 1);
+        ctx.beginPath();
+        ctx.moveTo(s * 2, -s * .3); ctx.quadraticCurveTo(s * .6, -s * .2, s * .2, -s * .1);
+        ctx.quadraticCurveTo(-s * .2, -s * (1.6 + flap), -s * 1.6, -s * (1.3 + flap));
+        ctx.quadraticCurveTo(-s * .8, -s * .5, -s * .6, s * .2);
+        ctx.quadraticCurveTo(-s * 1.6, s * .3, -s * 2.4, -s * .2);
+        ctx.quadraticCurveTo(-s * 1.2, s * .9, s * .4, s * .45);
+        ctx.quadraticCurveTo(s * 1.1, -s * .05, s * 2, -s * .3);
+        ctx.fill();
+      }
+    }
+    ctx.restore();
+  }
+}
+
+// ---------------------------------------------------------------- kingdoms
+const TINTS = ["176,74,58", "62,110,128", "112,126,52", "134,82,128", "190,128,36"];
+const RANKS = ["Kingdom", "Duchy", "Principality", "March", "Earldom"];
+const layer = document.createElement("canvas"), lctx = layer.getContext("2d");
+const older = document.createElement("canvas"), octx = older.getContext("2d");
+function newRealm(seat) {
+  const tint = TINTS.find(t => !realms.some(r => r.tint === t));
+  const r = { name: `${pick(RANKS)} of ${pick(HEADS)}${pick(["mar", "land", "reach", "gard", "vale"])}`, seat, tint, power: 1, spots: [] };
+  realms.push(r);
+  return r;
+}
+// the town farthest from every existing capital
+function remoteTown() {
+  const free_ = living_().filter(t => !realms.some(r => r.seat === t));
+  const gap = t => Math.min(...realms.map(r => dist(r.seat, t)), 1e9);
+  return free_.sort((a, b) => gap(b) - gap(a))[0];
+}
+
+// each realm spreads out from its capital; hills and rivers slow it, so borders tend to follow them
+function claimLand() {
+  owner = new Int8Array(N).fill(-1);
+  const cost = new Float64Array(N).fill(1e9), q = new Heap();
+  realms.forEach((r, k) => { const i = cellOf(r.seat.x, r.seat.y); cost[i] = 0; owner[i] = k; q.push(0, i); });
+  while (q.size) {
+    const [d, i] = q.pop();
+    if (d > cost[i]) continue;
+    around(i, (j, w) => {
+      const rough = sea[j] ? 3 : 1 + Math.max(0, elev[j] - .25) * 9 + (wet[j] ? 6 : 0);
+      const total = d + rough * w / realms[owner[i]].power;
+      if (total < cost[j]) { cost[j] = total; owner[j] = owner[i]; q.push(total, j); }
+    });
+  }
+}
+
+function blur(f) {
+  for (let pass = 0; pass < 2; pass++) {
+    const out = new Float32Array(N);
+    for (let i = 0; i < N; i++) {
+      let sum = f[i], n = 1;
+      around(i, j => { sum += f[j]; n++; });
+      out[i] = sum / n;
+    }
+    f = out;
+  }
+  return f;
+}
+
+// tint the borders, keeping the previous sheet so the change can fade across
+function paintRealms() {
+  claimLand();
+  octx.clearRect(0, 0, W, H); octx.drawImage(layer, 0, 0, W, H);
+  const g = lctx;
+  g.clearRect(0, 0, W, H);
+  g.save(); g.lineCap = g.lineJoin = "round";
+  realms.forEach((r, k) => {
+    const f = blur(Float32Array.from(owner, o => o === k ? 1 : 0));
+    g.fillStyle = `rgba(${r.tint},.09)`;
+    for (let i = 0; i < N; i++) if (owner[i] === k && !sea[i]) g.fillRect(cx(i) - C / 2, cy(i) - C / 2, C, C);
+    g.strokeStyle = `rgba(${r.tint},.5)`; g.lineWidth = U * 1.1; contour(g, f, .68);
+    g.strokeStyle = `rgba(${r.tint},.22)`; g.lineWidth = U * 1.1; contour(g, f, .86);
+    g.strokeStyle = "rgba(59,47,34,.55)"; g.lineWidth = 1.1; contour(g, f, .5);
+    // places where the realm's name could be lettered, most central first
+    const mine = [];
+    for (let i = 0; i < N; i++) if (owner[i] === k && !sea[i] && f[i] > .9 && free(cx(i), cy(i))) mine.push({ x: cx(i), y: cy(i) });
+    const mx = mine.reduce((s, p) => s + p.x, 0) / mine.length, my = mine.reduce((s, p) => s + p.y, 0) / mine.length;
+    mine.sort((a, b) => Math.hypot(a.x - mx, a.y - my) - Math.hypot(b.x - mx, b.y - my));
+    r.spots = mine.filter((_, n) => n % 9 === 0);
+  });
+  // trim away anything that strayed over the sea
+  g.globalCompositeOperation = "destination-out"; g.fillStyle = "#000"; traceSea(g); g.fill();
+  g.restore();
+  repainted = now;
+}
+
+function foundRealms() {
+  realms = [];
+  for (let k = 0; k < 3; k++) { const t = remoteTown(); if (t) newRealm(t); }
+  paintRealms();
+  repainted = -1e9;
+}
+
+const neighbours = k => {
+  const found = new Set();
+  for (let i = 0; i < N; i++) if (owner[i] === k) around(i, j => { if (owner[j] !== k && owner[j] >= 0 && !sea[j]) found.add(owner[j]); });
+  return [...found];
+};
+
+function politics() {
+  let changed = false;
+  // a capital that falls empty: the court moves, or the realm is finished
+  for (const r of [...realms]) {
+    if (!r.seat.dead) continue;
+    const k = realms.indexOf(r);
+    const next = living_().filter(t => owner[cellOf(t.x, t.y)] === k).sort((a, b) => b.size - a.size)[0];
+    if (next) { r.seat = next; note(`The court of the ${r.name} removes to ${next.name}.`); }
+    else { realms.splice(k, 1); note(`The ${r.name} is no more.`); }
+    claimLand(); changed = true;
+  }
+  if (year >= nextRealm) {
+    nextRealm = year + Math.floor(between(30, 55));
+    const rising = realms.length < 2 || (realms.length < 4 && rand() < .25);
+    const seat = rising && remoteTown();
+    if (seat) {
+      const r = newRealm(seat);
+      note(`${seat.name} throws off its masters: the ${r.name} is proclaimed.`);
+      changed = true;
+    } else if (realms.length > 1) {
+      const a = pick(realms), others = neighbours(realms.indexOf(a));
+      const b = others.length ? realms[pick(others)] : pick(realms.filter(r => r !== a));
+      a.power = Math.min(1.9, a.power * 1.35); b.power = Math.max(.5, b.power / 1.3);
+      // everyone slowly recovers toward an even footing
+      for (const r of realms) r.power += (1 - r.power) * .12;
+      claimLand();
+      const k = realms.indexOf(a), lost = owner[cellOf(b.seat.x, b.seat.y)] !== realms.indexOf(b) || (b.power < .82 && rand() < .4);
+      if (lost) {
+        realms.splice(realms.indexOf(b), 1);
+        note(`${b.seat.name} falls. The ${b.name} is swallowed by the ${a.name}.`);
+      } else {
+        note(`The ${a.name} seizes lands from the ${b.name}.`);
+        const p = spot(i => !sea[i] && !wet[i] && owner[i] === k && neighbourCell(i, realms.indexOf(b)));
+        if (p) mark("battle", p.x, p.y, `Field of ${pick(HEADS)}${pick(TAILS)}, ${year}`);
+      }
+      changed = true;
+    }
+  }
+  if (changed) paintRealms();
+}
+function neighbourCell(i, k) { let yes = false; around(i, j => around(j, m => { if (owner[m] === k) yes = true; })); return yes; }
+
+// ---------------------------------------------------------------- forest
+function seedForest() {
+  forest = new Uint8Array(N);
+  const s = 9 / Math.max(W, H);
+  for (let i = 0; i < N; i++) {
+    if (!sea[i] && !wet[i] && elev[i] < .42 && woods(cx(i) * s, cy(i) * s) > .55) forest[i] = 1;
+  }
+}
+function clearAround(town, r) {
+  for (let y = town.y - r; y <= town.y + r; y += C) for (let x = town.x - r; x <= town.x + r; x += C) {
+    if (Math.hypot(x - town.x, y - town.y) < r * between(.6, 1.1)) forest[cellOf(x, y)] = 0;
+  }
+}
+function growForest() {
+  // woods creep outward from their edges, except near people
+  for (let k = 0; k < N / 260; k++) {
+    const i = Math.floor(rand() * N);
+    if (!forest[i]) continue;
+    let target = -1;
+    around(i, j => { if (rand() < .2) target = j; });
+    if (target < 0 || sea[target] || wet[target] || elev[target] > .42) continue;
+    if (towns.some(t => !t.dead && Math.hypot(t.x - cx(target), t.y - cy(target)) < U * (3 + t.size * 1.6))) continue;
+    forest[target] = 1;
+  }
+}
+
+// ---------------------------------------------------------------- happenings
+function mark(kind, x, y, label) {
+  const most = { wreck: 3, battle: 3, light: 2, mill: 3, stones: 1, serpent: 1, lair: 1, fire: 2, plague: 1, fort: 3 }[kind];
+  const same = marks.filter(m => m.kind === kind);
+  if (same.length >= most) marks.splice(marks.indexOf(same[0]), 1);
+  marks.push(inked({ kind, x, y, label, born: year }));
+  if (marks.length > 14) marks.shift();
+}
+function spot(test) {
+  for (let t = 0; t < 300; t++) {
+    const i = Math.floor(rand() * N), x = cx(i), y = cy(i);
+    if (free(x, y) && test(i) && !marks.some(m => Math.hypot(m.x - x, m.y - y) < U * 7) &&
+        !towns.some(o => Math.hypot(o.x - x, o.y - y) < U * 5)) return { x, y };
+  }
+  return null;
+}
+function happening() {
+  const living = towns.filter(t => !t.dead);
+  const roll = rand();
+  if (roll < .34) {
+    const p = spot(i => sea[i] && seaDist[i] > 2 && seaDist[i] < 12);
+    if (!p) return;
+    const ship = pick(SHIPS);
+    mark("wreck", p.x, p.y, `Wreck of the ${ship}, ${year}`);
+    note(`The ${ship} is lost off this coast.`);
+  } else if (roll < .47) {
+    const p = spot(i => !sea[i] && !forest[i] && elev[i] < .3);
+    if (!p) return;
+    mark("battle", p.x, p.y, `Battle, ${year}`);
+    note(living.length ? `A battle is fought near ${living.reduce((a, b) => dist(a, p) < dist(b, p) ? a : b).name}.` : "A battle is fought.");
+  } else if (roll < .62) {
+    const p = spot(i => !sea[i] && !wet[i] && seaDist[i] === 0 && nearSea(i));
+    if (!p) return;
+    mark("light", p.x, p.y, "Light Ho.");
+    note("A light is raised upon the shore.");
+  } else if (roll < .76) {
+    const p = spot(i => !sea[i] && !wet[i] && elev[i] < .3 && nearRiver(i));
+    if (!p) return;
+    mark("mill", p.x, p.y, "Mill");
+    note("A mill is built beside the water.");
+  } else if (roll < .88) {
+    const p = spot(i => !sea[i] && elev[i] > .12);
+    if (!p) return;
+    mark("stones", p.x, p.y, "Old Stones");
+    note("Ancient stones are discovered.");
+  } else {
+    const p = spot(i => sea[i] && seaDist[i] > 10);
+    if (!p) return;
+    mark("serpent", p.x, p.y, "here a serpent was seen");
+    note("Sailors report a serpent.");
+  }
+}
+function nearSea(i) { let yes = false; around(i, j => { if (sea[j]) yes = true; }); return yes; }
+function nearRiver(i) { let yes = false; around(i, j => around(j, k => { if (wet[k]) yes = true; })); return yes; }
+
+function advance() {
+  year++;
+  growForest();
+  marks = marks.filter(m => year - m.born < (["stones", "light", "lair", "fort"].includes(m.kind) ? 600 : m.kind === "plague" ? 60 : 220));
+  const living = towns.filter(t => !t.dead);
+  if (living.length < 6 ? rand() < .2 : living.length < 12 && rand() < .025) foundTown();
+  for (const t of living) {
+    const cap = living.filter(o => o.size >= 3).length >= 3 ? 2 : living.some(o => o.size === 4) ? 3 : 4;
+    if (t.size > 1 && rand() < .0015) {
+      t.size--; note(`Trade declines at ${t.name}.`);
+    } else if (rand() < .0025 && t.size < cap) {
+      t.size++; t.at = now; clearAround(t, U * (2.5 + t.size * 1.4));
+      note(t.size === 3 ? `${t.name} is now a market town.` : t.size === 4 ? `${t.name} is made a city.` : `${t.name} grows.`);
+    } else if (rand() < .0011 && living.length > 3) {
+      t.dead = year; t.at = now;
+      for (const r of roads) if (!r.gone && (r.a === t || r.b === t)) r.gone = now;
+      note(`${t.name} is deserted.`);
+    }
+  }
+  if (rand() < .014) resettle();
+  const oldest = towns.filter(t => t.dead).sort((a, b) => b.dead - a.dead).slice(4);
+  towns = towns.filter(t => !t.dead || (year - t.dead < 320 && !oldest.includes(t)));
+  roads = roads.filter(r => !r.gone || now - r.gone < 90000);
+  conflicts();
+  if (realms.length || year >= nextRealm) politics();
+  if (rand() < .045) happening();
+  if (year >= nextRoad && moveRoad()) nextRoad = year + Math.floor(between(30, 50));
+  if (year >= nextRiver && shiftRiver()) nextRiver = year + Math.floor(between(40, 65));
+  if (year - lastNews >= 9) happening();
+}
+
+// ---------------------------------------------------------------- engraving
+function line(g, p, n = p.length) {
+  if (n < 2) return;
+  g.beginPath(); g.moveTo(p[0].x, p[0].y);
+  for (let i = 1; i < n; i++) g.lineTo(p[i].x, p[i].y);
+  g.stroke();
+}
+// marching squares: trace where a gridded value crosses a level
+function contour(g, field, level) {
+  g.beginPath();
+  for (let y = 0; y < ROWS - 1; y++) for (let x = 0; x < COLS - 1; x++) {
+    const v = [field[idx(x, y)], field[idx(x + 1, y)], field[idx(x + 1, y + 1)], field[idx(x, y + 1)]];
+    const at = [[x, y], [x + 1, y], [x + 1, y + 1], [x, y + 1]];
+    const hits = [];
+    for (let e = 0; e < 4; e++) {
+      const a = v[e] - level, b = v[(e + 1) % 4] - level;
+      if (a < 0 !== b < 0) {
+        const t = a / (a - b), p = at[e], q = at[(e + 1) % 4];
+        hits.push([(p[0] + (q[0] - p[0]) * t + .5) * C, (p[1] + (q[1] - p[1]) * t + .5) * C]);
+      }
+    }
+    for (let k = 0; k + 1 < hits.length; k += 2) { g.moveTo(...hits[k]); g.lineTo(...hits[k + 1]); }
+  }
+  g.stroke();
+}
+
+const SEA_TINT = "rgba(112,156,172,.74)";
+// the water as one shape, cut along the same line the engraver draws for the coast
+function traceSea(g) {
+  const value = (x, y) => elev[idx(Math.max(0, Math.min(COLS - 1, x)), Math.max(0, Math.min(ROWS - 1, y)))];
+  g.beginPath();
+  for (let y = -1; y < ROWS; y++) for (let x = -1; x < COLS; x++) {
+    const at = [[x, y], [x + 1, y], [x + 1, y + 1], [x, y + 1]], v = at.map(([a, b]) => value(a, b));
+    if (v.every(e => e >= 0)) continue;
+    let first = true;
+    const point = (a, b) => { g[first ? "moveTo" : "lineTo"]((a + .5) * C, (b + .5) * C); first = false; };
+    for (let e = 0; e < 4; e++) {
+      const p = at[e], q = at[(e + 1) % 4], a = v[e], b = v[(e + 1) % 4];
+      if (a < 0) point(p[0], p[1]);
+      if (a < 0 !== b < 0) { const t = a / (a - b); point(p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t); }
+    }
+    g.closePath();
+  }
+}
+
+function engraveBase() {
+  const g = bctx;
+  g.fillStyle = PAPER; g.fillRect(0, 0, W, H);
+  for (let i = 0; i < W * H / 60; i++) {
+    g.fillStyle = rand() < .5 ? "rgba(100,70,35,.08)" : "rgba(255,250,230,.14)";
+    g.fillRect(rand() * W, rand() * H, between(.5, 2), between(.5, 2));
+  }
+  for (let i = 0; i < 26; i++) {  // foxing
+    const x = rand() * W, y = rand() * H, r = between(20, 140);
+    const f = g.createRadialGradient(x, y, 0, x, y, r);
+    f.addColorStop(0, "rgba(140,95,45,.09)"); f.addColorStop(1, "rgba(140,95,45,0)");
+    g.fillStyle = f; g.fillRect(x - r, y - r, r * 2, r * 2);
+  }
+  g.fillStyle = SEA_TINT; traceSea(g); g.fill();
+
+  // rhumb lines from a point at sea
+  let hub = { x: W * .5, y: H * .5 }, deep = -1;
+  for (let i = 0; i < N; i++) {
+    const x = cx(i), y = cy(i);
+    const s = sea[i] ? Math.min(seaDist[i] * C, x, W - x, y, H - y) : -1;
+    const b = frameBox[0];
+    const hidden = x > b.x - U * 8 && x < b.x + b.w + U * 8 && y > b.y - U * 9 && y < b.y + b.h + U * 11;
+    if (s > deep && !hidden) { deep = s; hub = { x, y }; }
+  }
+  g.save();
+  const mask = new Path2D();
+  for (let i = 0; i < N; i++) if (sea[i] && seaDist[i] > 2) mask.rect(cx(i) - C / 2, cy(i) - C / 2, C + .5, C + .5);
+  g.clip(mask);
+  g.strokeStyle = "rgba(59,47,34,.2)"; g.lineWidth = .6;
+  for (let k = 0; k < 32; k++) {
+    const a = k * Math.PI / 16;
+    line(g, [hub, { x: hub.x + Math.cos(a) * W * 2, y: hub.y + Math.sin(a) * W * 2 }]);
+  }
+  g.restore();
+
+  g.strokeStyle = INK; g.lineWidth = 1.5; contour(g, elev, 0);
+  [[.9, .55], [1.9, .42], [3.1, .3], [4.6, .2], [6.6, .12]].forEach(([d, a]) => {
+    g.strokeStyle = `rgba(59,47,34,${a})`; g.lineWidth = .7; contour(g, seaDist, d);
+  });
+  // shore stipple
+  g.fillStyle = "rgba(59,47,34,.45)";
+  for (let i = 0; i < N; i++) if (!sea[i] && nearSea(i) && rand() < .7) g.fillRect(cx(i) + between(-C, C) / 2, cy(i) + between(-C, C) / 2, 1, 1);
+
+  // hills, drawn north to south so nearer ones overlap
+  const hills = [];
+  for (let y = 0; y < H; y += U * 2.6) for (let x = 0; x < W; x += U * 3.8) {
+    const px = x + between(-U, U) * .7, py = y + between(-U, U) * .5, i = cellOf(px, py);
+    if (!sea[i] && elev[i] > .4 && !wet[i] && free(px, py)) hills.push({ x: px, y: py, e: elev[i], i });
+  }
+  for (const h of hills) {
+    const s = U * (.8 + Math.min(1.3, (h.e - .4) * 4)), top = s * between(.8, 1.15), lean = between(-.2, .2) * s;
+    g.beginPath(); g.moveTo(h.x - s, h.y);
+    g.quadraticCurveTo(h.x - s * .35, h.y - top * .5, h.x + lean, h.y - top);
+    g.quadraticCurveTo(h.x + s * .45, h.y - top * .45, h.x + s, h.y);
+    g.fillStyle = PAPER; g.fill();
+    g.strokeStyle = INK; g.lineWidth = 1; g.stroke();
+    g.lineWidth = .6;
+    for (let k = 1; k < 6; k++) {
+      const t = k / 6, x = h.x + lean + (s - lean) * t * .9, y = h.y - top * (1 - t) * .85;
+      line(g, [{ x, y }, { x: x - s * .14, y: h.y - top * .05 }]);
+    }
+  }
+  frameBox[1] = { x: hub.x - U * 7, y: hub.y - U * 8.5, w: U * 14, h: U * 15.5 };
+  drawFrame(g, hub);
+}
+
+function drawFrame(g, hub) {
+  // compass rose
+  const r = U * 6;
+  g.save(); g.translate(hub.x, hub.y);
+  g.strokeStyle = INK; g.lineWidth = .8;
+  for (const k of [r * .72, r * .62]) { g.beginPath(); g.arc(0, 0, k, 0, 7); g.stroke(); }
+  for (const [n, len, turn] of [[8, r * .55, Math.PI / 8], [4, r * .75, Math.PI / 4], [4, r, 0]]) {
+    for (let k = 0; k < n; k++) {
+      g.save(); g.rotate(turn + k * Math.PI * 2 / n);
+      for (const half of [-1, 1]) {
+        g.beginPath(); g.moveTo(0, 0); g.lineTo(half * len * .13, -len * .2); g.lineTo(0, -len); g.closePath();
+        g.fillStyle = half < 0 ? INK : PAPER; g.fill(); g.stroke();
+      }
+      g.restore();
+    }
+  }
+  g.fillStyle = INK; g.textAlign = "center"; g.font = `${U * 1.9}px ${SERIF}`; g.fillText("N", 0, -r - U * .5);
+  g.restore();
+
+  // neat line and graduated border
+  const m = U * 1.2;
+  g.strokeStyle = INK; g.lineWidth = 1.4; g.strokeRect(m * .4, m * .4, W - m * .8, H - m * .8);
+  g.lineWidth = .7; g.strokeRect(m, m, W - m * 2, H - m * 2);
+  g.fillStyle = INK;
+  for (let x = m, k = 0; x < W - m; x += U * 3, k++) if (k % 2) for (const y of [m * .4, H - m]) g.fillRect(x, y, Math.min(U * 3, W - m - x), m * .6);
+  for (let y = m, k = 0; y < H - m; y += U * 3, k++) if (k % 2) for (const x of [m * .4, W - m]) g.fillRect(x, y, m * .6, Math.min(U * 3, H - m - y));
+
+  const b = frameBox[0];
+  g.fillStyle = PAPER; g.fillRect(b.x, b.y, b.w, b.h);
+  g.lineWidth = 1.6; g.strokeRect(b.x, b.y, b.w, b.h);
+  g.lineWidth = .7; g.strokeRect(b.x + 4, b.y + 4, b.w - 8, b.h - 8);
+  g.fillStyle = INK; g.textAlign = "center";
+  const mid = b.x + b.w / 2;
+  g.font = `italic ${U * 1.5}px ${SERIF}`; g.fillText("A New and Accurate Map of the", mid, b.y + U * 2.7);
+  g.font = `${U * 2.4}px ${SERIF}`; g.fillText(`THE LANDS OF ${pick(HEADS).toUpperCase()}MERE`, mid, b.y + U * 5.6);
+  g.font = `italic ${U * 1.3}px ${SERIF}`; g.fillText("amended from time to time", mid, b.y + U * 7.6);
+}
+
+function tree(x, y, v) {
+  const s = U * (.5 + (v % 3) * .08);
+  ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x, y - s * .5); ctx.stroke();
+  ctx.beginPath(); ctx.arc(x, y - s, s * .62, 0, 7); ctx.fill(); ctx.stroke();
+  ctx.beginPath(); ctx.arc(x, y - s, s * .38, -.6, 1.7); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x + s * .9, y); ctx.stroke();
+}
+
+function label(text, x, y, size, italic, alpha = 1, color = INK, onSea = sea[cellOf(x, y)]) {
+  ctx.globalAlpha = alpha;
+  ctx.font = `${italic ? "italic " : ""}${size}px ${SERIF}`; ctx.textAlign = "center";
+  ctx.lineWidth = 3.5; ctx.strokeStyle = onSea ? "rgba(153,182,183,.9)" : "rgba(231,218,187,.9)"; ctx.lineJoin = "round";
+  ctx.strokeText(text, x, y); ctx.fillStyle = color; ctx.fillText(text, x, y);
+  ctx.globalAlpha = 1;
+}
+let taken = [];
+const clash = (a, b) => a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+const box = (x, y, w, h) => ({ x: x - w / 2, y: y - h / 2, w, h });
+// try below, above, right and left of a symbol; (rx, up, down) is the symbol's extent
+function place(x, y, rx, up, down, w, h) {
+  for (const gap of [0, U * 1.4]) {
+    for (const [dx, dy] of [[0, down + h / 2 + gap], [0, -up - h / 2 - gap], [rx + w / 2 + gap, 0], [-rx - w / 2 - gap, 0],
+                            [rx + w / 2, down + gap], [-rx - w / 2, down + gap], [rx + w / 2, -up - gap], [-rx - w / 2, -up - gap]]) {
+      const b = box(x + dx, y + dy, w, h);
+      if (b.x < U * 1.5 || b.x + w > W - U * 1.5 || b.y < U * 1.5 || b.y + h > H - U * 1.5) continue;
+      if (taken.some(o => clash(o, b))) continue;
+      taken.push(b);
+      return { x: x + dx, y: y + dy + h * .3 };
+    }
+  }
+  return null;
+}
+function measure(text, size, italic) {
+  ctx.font = `${italic ? "italic " : ""}${size}px ${SERIF}`;
+  return ctx.measureText(text).width + 4;
+}
+const townExtent = t => ({ rx: U * [1.1, 1.8, 1.9, 2.8][t.size - 1], up: U * [1.6, 3.8, 3.8, 3.8][t.size - 1], down: U * 1.2 });
+
+function writeLabels() {
+  const b = frameBox[0], rose = frameBox[1];
+  taken = [{ x: b.x, y: b.y, w: b.w, h: b.h + U * 3 }];
+  if (rose) taken.push(rose);
+  for (const t of towns) { const e = townExtent(t); taken.push({ x: t.x - e.rx, y: t.y - e.up, w: e.rx * 2, h: e.up + e.down }); }
+  for (const m of marks) taken.push(box(m.x, m.y - U * .3, U * (m.kind === "serpent" ? 7 : 3.6), U * 3));
+
+  for (const r of realms) taken.push(box(r.seat.x, r.seat.y - townExtent(r.seat).up - U * .9, U * 2, U * 1.3));
+  // realm names go down first, as the largest lettering on the sheet
+  for (const r of realms) {
+    const text = r.name.toUpperCase().split("").join("\u200a"), size = U * 2.1, w = measure(text, size, false);
+    for (const p of r.spots) {
+      const b = box(p.x, p.y, w, size);
+      if (b.x < U * 2 || b.x + w > W - U * 2 || b.y < U * 2 || b.y + size > H - U * 6 || taken.some(o => clash(o, b))) continue;
+      taken.push(b);
+      label(text, p.x, p.y + size * .35, size, false, .85, `rgb(${r.tint.split(",").map(v => v * .6 | 0)})`);
+      break;
+    }
+  }
+  // older places keep their positions; newcomers fit in around them
+  for (const t of towns) {
+    const p = progress(t);
+    if (p <= 0) continue;
+    const size = U * (1.8 + t.size * .25), italic = t.size < 3, e = townExtent(t);
+    const full = italic ? t.name : t.name.toUpperCase();
+    const w = measure(full, size, italic);
+    const old = !t.dead && t.former ? `once ${t.former}` : "";
+    const wide = old ? Math.max(w, measure(old, size * .65, true)) : w;
+    const at = place(t.x, t.y, e.rx, e.up, e.down, wide, size * (t.dead || old ? 1.8 : 1.05));
+    if (!at) continue;
+    const y = t.dead || old ? at.y - size * .4 : at.y;
+    if (old) label(old, at.x, y + size * .75, size * .65, true, .75);
+    label(full.slice(0, Math.ceil(full.length * p)), at.x, y, size, italic, t.dead ? .6 : 1);
+    if (t.dead) {
+      ctx.strokeStyle = RED; ctx.lineWidth = 1.2;
+      line(ctx, [{ x: at.x - w / 2, y: y - size * .3 }, { x: at.x + w / 2, y: y - size * .35 }]);
+      label("deserted", at.x, y + size * .8, size * .7, true, .8, RED);
+    }
+  }
+  for (const m of marks) {
+    const p = progress(m);
+    if (p <= 0) continue;
+    const size = U * 1.5;
+    const at = place(m.x, m.y, U * (m.kind === "serpent" ? 3.5 : 1.8), U * 2, U * 1.2, measure(m.label, size, true), size);
+    if (at) label(m.label.slice(0, Math.ceil(m.label.length * p)), at.x, at.y, size, true, .95);
+  }
+  for (const w of wars) {
+    if (w.done) continue;
+    const p = along(w);
+    const head = w.path[Math.max(0, Math.ceil(w.path.length * p) - 1)];
+    const text = w.kind === "orcs" ? `Host of ${w.chief}` : w.kind === "voyage" ? `The ${w.name}` : w.name, size = U * 1.7;
+    const at = place(head.x, head.y, U * 2.6, U * 3.6, U * 1.4, measure(text, size, true), size);
+    if (at) label(text, at.x, at.y, size, true, 1, RED);
+  }
+  // a river name slides along its course until it finds clear water or land
+  for (const r of rivers) {
+    const n = r.path.length, size = U * 1.25, w = measure(r.name, size, true);
+    for (const f of [.55, .4, .7, .25, .85]) {
+      const m = Math.floor(n * f), p = r.path[m], q = r.path[Math.min(n - 1, m + 12)];
+      if (!p || !q) continue;
+      let a = Math.atan2(q.y - p.y, q.x - p.x);
+      if (Math.abs(a) > Math.PI / 2) a -= Math.sign(a) * Math.PI;
+      const mx = p.x + Math.sin(a) * U * 1.3, my = p.y - Math.cos(a) * U * 1.3;
+      const bb = box(mx, my, Math.abs(Math.cos(a)) * w + Math.abs(Math.sin(a)) * size, Math.abs(Math.sin(a)) * w + Math.abs(Math.cos(a)) * size);
+      if (!free(p.x, p.y) || taken.some(o => clash(o, bb))) continue;
+      taken.push(bb);
+      ctx.save(); ctx.translate(mx, my); ctx.rotate(a); label(r.name, 0, size * .3, size, true, 1, INK, false); ctx.restore();
+      break;
+    }
+  }
+}
+
+const progress = o => Math.max(0, Math.min(1, (now - o.at) / INK_MS));
+
+function drawTown(t) {
+  const p = progress(t);
+  if (p <= 0) return;
+  const s = U * .85;
+  ctx.strokeStyle = INK; ctx.lineWidth = 1;
+  const house = (dx, dy, tall) => {
+    const x = t.x + dx, y = t.y + dy;
+    ctx.fillStyle = PAPER; ctx.fillRect(x - s / 2, y - s * tall, s, s * tall); ctx.strokeRect(x - s / 2, y - s * tall, s, s * tall);
+    ctx.fillStyle = t.dead ? PAPER : RED;
+    ctx.beginPath(); ctx.moveTo(x - s * .65, y - s * tall); ctx.lineTo(x, y - s * (tall + .7)); ctx.lineTo(x + s * .65, y - s * tall); ctx.closePath(); ctx.fill(); ctx.stroke();
+  };
+  ctx.globalAlpha = t.dead ? .45 : Math.min(1, p * 2);
+  if (t.size === 4) { ctx.beginPath(); ctx.ellipse(t.x, t.y - s * .4, s * 3, s * 2, 0, 0, Math.PI * 2 * p); ctx.stroke(); }
+  const spots = [[0, 0, 1], [-s * 1.3, s * .3, .9], [s * 1.3, s * .2, .8], [-s * .6, s * 1.2, .8], [s * .8, s * 1.2, .9], [s * .2, -s * 1.3, .8], [-s * 1.7, -s * .8, .7]];
+  spots.slice(0, [1, 3, 5, 7][t.size - 1]).forEach(([dx, dy, tall]) => house(dx, dy, tall));
+  if (t.size >= 2) {  // church
+    house(0, -s * .2, 2.1);
+    ctx.beginPath(); ctx.moveTo(t.x, t.y - s * 3.2); ctx.lineTo(t.x, t.y - s * 4.2); ctx.moveTo(t.x - s * .35, t.y - s * 3.8); ctx.lineTo(t.x + s * .35, t.y - s * 3.8); ctx.stroke();
+  }
+  ctx.globalAlpha = 1;
+}
+
+function drawMark(m) {
+  const p = progress(m);
+  if (p <= 0) return;
+  const s = U * 1.15, { x, y } = m;
+  ctx.save();
+  ctx.globalAlpha = Math.min(1, p * 1.5);
+  ctx.strokeStyle = INK; ctx.fillStyle = INK; ctx.lineWidth = 1.1;
+  const path = pts => line(ctx, pts.map(([a, b]) => ({ x: x + a * s, y: y + b * s })));
+  if (m.kind === "wreck") {
+    path([[-1.4, -.1], [-.8, .6], [.8, .6], [1.5, -.5], [-1.4, -.1]]);
+    path([[-.2, .1], [.5, -1.8]]); path([[-.3, -1.2], [.9, -.8]]);
+    path([[-2, .7], [-1.3, .5], [-.6, .8], [.2, .6], [1, .8], [1.9, .6]]);
+  } else if (m.kind === "battle") {
+    for (const d of [-1, 1]) { path([[-d, .8], [d, -1]]); path([[-d * .9, .1], [-d * .2, .8]]); }
+  } else if (m.kind === "light") {
+    path([[-.5, .6], [-.3, -1.2], [.3, -1.2], [.5, .6], [-.5, .6]]);
+    ctx.fillStyle = RED; ctx.beginPath(); ctx.arc(x, y - s * 1.5, s * .3, 0, 7); ctx.fill();
+    const glow = .5 + .5 * Math.sin(now / 700);
+    ctx.globalAlpha *= glow;
+    for (let k = -3; k <= 3; k += 2) path([[Math.sin(k * .4) * .7, -1.5 - Math.cos(k * .4) * .7], [Math.sin(k * .4) * 1.5, -1.5 - Math.cos(k * .4) * 1.5]]);
+  } else if (m.kind === "mill") {
+    path([[-.5, .6], [-.35, -.6], [.35, -.6], [.5, .6], [-.5, .6]]);
+    const a = now / 2600;
+    for (let k = 0; k < 4; k++) path([[0, -.7], [Math.cos(a + k * 1.571) * 1.2, -.7 + Math.sin(a + k * 1.571) * 1.2]]);
+  } else if (m.kind === "stones") {
+    for (const [a, b] of [[-1, 0], [-.35, -.45], [.4, -.35], [1, .1]]) { ctx.strokeRect(x + a * s - s * .15, y + b * s - s * .3, s * .3, s * .7); }
+  } else if (m.kind === "lair") {
+    ctx.beginPath(); ctx.moveTo(x - s * 1.5, y + s * .7); ctx.quadraticCurveTo(x, y - s * 2, x + s * 1.5, y + s * .7); ctx.closePath(); ctx.fill();
+    ctx.fillStyle = RED;
+    for (const d of [-1, 1]) { ctx.beginPath(); ctx.arc(x + d * s * .3, y, s * .14, 0, 7); ctx.fill(); }
+  } else if (m.kind === "fire") {
+    ctx.fillStyle = RED;
+    for (const [dx, big] of [[-.9, .7], [0, 1.2], [.9, .8]]) {
+      const lick = 1 + .15 * Math.sin(now / 160 + dx * 4), px = x + dx * s;
+      ctx.beginPath(); ctx.moveTo(px, y + s * .6);
+      ctx.bezierCurveTo(px - s * .8 * big, y + s * .2, px - s * .1, y - s * .4, px, y - s * 1.5 * big * lick);
+      ctx.bezierCurveTo(px + s * .2, y - s * .5, px + s * .8 * big, y, px, y + s * .6); ctx.fill();
+    }
+  } else if (m.kind === "plague") {
+    ctx.lineWidth = 2.4; ctx.strokeStyle = RED; path([[0, -1.3], [0, .9]]); path([[-.8, -.6], [.8, -.6]]);
+  } else if (m.kind === "fort") {
+    path([[-1.2, .7], [-1.2, -.9], [-.7, -.9], [-.7, -.4], [-.25, -.4], [-.25, -.9], [.25, -.9], [.25, -.4], [.7, -.4], [.7, -.9], [1.2, -.9], [1.2, .7], [-1.2, .7]]);
+    path([[-.25, .7], [-.25, .2], [.25, .2], [.25, .7]]);
+  } else if (m.kind === "serpent") {
+    ctx.lineWidth = 2;
+    for (let k = 0; k < 3; k++) { ctx.beginPath(); ctx.arc(x + (k - 1) * s * 1.3, y, s * .55, Math.PI, 0); ctx.stroke(); }
+    ctx.beginPath(); ctx.moveTo(x + s * 1.9, y); ctx.quadraticCurveTo(x + s * 2.6, y - s * 1.8, x + s * 3, y - s); ctx.stroke();
+    ctx.beginPath(); ctx.arc(x + s * 3.05, y - s * .95, s * .22, 0, 7); ctx.fill();
+    path([[-1.85, 0], [-2.5, -.5], [-2.3, .1]]);
+  }
+  ctx.restore();
+}
+
+function draw() {
+  ctx.drawImage(base, 0, 0, W, H);
+  const swap = Math.max(0, Math.min(1, (now - repainted) / 5000));
+  if (swap < 1) { ctx.globalAlpha = 1 - swap; ctx.drawImage(older, 0, 0, W, H); }
+  ctx.globalAlpha = swap; ctx.drawImage(layer, 0, 0, W, H); ctx.globalAlpha = 1;
+
+  // woods
+  ctx.strokeStyle = "rgba(59,47,34,.75)"; ctx.fillStyle = "#cfc699"; ctx.lineWidth = .7;
+  for (let y = 1; y < ROWS; y += 2) for (let x = (y >> 1) % 2; x < COLS; x += 2) {
+    const i = idx(x, y);
+    if (!forest[i]) continue;
+    const v = (x * 7 + y * 13) % 11;
+    const px = cx(i) + (v - 5) * .35, py = cy(i) + ((v * 3) % 7 - 3) * .5;
+    if (free(px, py)) tree(px, py, v);
+  }
+
+  const tb = frameBox[0];
+  ctx.save(); ctx.beginPath(); ctx.rect(0, 0, W, H); ctx.rect(tb.x, tb.y, tb.w, tb.h); ctx.clip("evenodd");
+  for (const g of ghosts) {
+    ctx.setLineDash([2, 4]); ctx.strokeStyle = `rgba(59,47,34,${Math.max(0, .7 * (1 - (now - g.at) / 120000))})`;
+    ctx.lineWidth = 1; line(ctx, g.path); ctx.setLineDash([]);
+  }
+
+  for (const r of rivers) {
+    const n = r.path.length;
+    ctx.lineCap = "round";
+    for (const [color, extra] of [[INK, 1.6], ["#9fbcc0", 0]]) {
+      ctx.strokeStyle = color;
+      for (let k = 0; k < 6; k++) {  // widen toward the mouth
+        ctx.lineWidth = U * (.12 + k * .09) + extra;
+        const a = Math.floor(n * k / 6), b = Math.min(n, Math.floor(n * (k + 1) / 6) + 1);
+        line(ctx, r.path.slice(a, b));
+      }
+    }
+  }
+
+  ctx.lineCap = "butt";
+  for (const r of roads) {
+    const n = Math.ceil(r.path.length * progress(r));
+    if (r.gone) {
+      ctx.strokeStyle = `rgba(59,47,34,${Math.max(0, .28 * (1 - (now - r.gone) / 90000))})`;
+      ctx.lineWidth = .8; ctx.setLineDash([1, 5]);
+    } else {
+      ctx.strokeStyle = "rgba(140,53,38,.85)"; ctx.lineWidth = 1.3; ctx.setLineDash([6, 3]);
+    }
+    line(ctx, r.path, n);
+  }
+  ctx.setLineDash([]);
+  drawWars();
+  ctx.restore();
+
+  marks.forEach(drawMark);
+  towns.forEach(drawTown);
+  for (const r of realms) {
+    const t = r.seat, e = townExtent(t), x = t.x, y = t.y - e.up - U * .3, s = U * .8;
+    ctx.beginPath(); ctx.moveTo(x - s, y); ctx.lineTo(x - s * 1.15, y - s * 1.1); ctx.lineTo(x - s * .5, y - s * .55);
+    ctx.lineTo(x, y - s * 1.35); ctx.lineTo(x + s * .5, y - s * .55); ctx.lineTo(x + s * 1.15, y - s * 1.1); ctx.lineTo(x + s, y); ctx.closePath();
+    ctx.fillStyle = `rgb(${r.tint})`; ctx.fill(); ctx.strokeStyle = INK; ctx.lineWidth = .9; ctx.stroke();
+  }
+  writeLabels();
+
+  if (focus) drawBanner();
+  notes = focus ? [] : notes.filter(n => now - n.at < 8000).slice(-1);
+  for (const n of notes) {
+    const t = now - n.at, size = U * 1.6;
+    ctx.font = `italic ${size}px ${SERIF}`;
+    const w = ctx.measureText(n.text).width + size * 2;
+    ctx.globalAlpha = Math.max(0, Math.min(1, t / 700, (8000 - t) / 1500));
+    ctx.fillStyle = PAPER; ctx.fillRect(W / 2 - w / 2, H - size * 3.6, w, size * 2);
+    ctx.strokeStyle = INK; ctx.lineWidth = .8; ctx.strokeRect(W / 2 - w / 2, H - size * 3.6, w, size * 2);
+    ctx.fillStyle = INK; ctx.textAlign = "center"; ctx.fillText(n.text, W / 2, H - size * 2.25);
+    ctx.globalAlpha = 1;
+  }
+  const b = frameBox[0];
+  drawYear(b);
+}
+
+// the year rolls over like an odometer; only the digits that change move
+function drawYear(b) {
+  const mid = b.x + b.w / 2, size = U * 5, top = b.y + U * 9, base = top + U * 5.9;
+  ctx.strokeStyle = INK; ctx.lineWidth = .7;
+  line(ctx, [{ x: b.x + U * 5, y: top }, { x: b.x + b.w - U * 5, y: top }]);
+  ctx.fillStyle = INK; ctx.textAlign = "center";
+  ctx.font = `italic ${U * 1.4}px ${SERIF}`;
+  if (focus) ctx.fillStyle = RED;
+  ctx.fillText(focus ? `${monthOf(focus)}, ${calendar.age}` : `In the year ${calendar.age}`, mid, top + U * 1.7);
+  ctx.fillStyle = INK;
+
+  const now_ = String(year), before_ = String(year - 1);
+  const turn = focus ? 1 : Math.min(1, owed / .35), ease = turn * turn * (3 - 2 * turn);
+  ctx.font = `${size}px ${SERIF}`;
+  const step = size * .62, left = mid - step * (now_.length - 1) / 2;
+  ctx.save();
+  ctx.beginPath(); ctx.rect(b.x + 6, base - size * .82, b.w - 12, size * 1.02); ctx.clip();
+  for (let k = 0; k < now_.length; k++) {
+    const x = left + k * step;
+    if (now_[k] === before_[k] || ease === 1) ctx.fillText(now_[k], x, base);
+    else {
+      ctx.fillText(before_[k], x, base - ease * size);
+      ctx.fillText(now_[k], x, base + (1 - ease) * size);
+    }
+  }
+  ctx.restore();
+}
+
+// while time runs slowly the banner says why
+function drawBanner() {
+  const w = focus, size = U * 2;
+  const text = `${monthOf(w)} ${stamp()} ${w.done ? w.result : w.title + "."}`;
+  const sub_ = w.done ? "The years resume their course" : "Time slows as events unfold";
+  ctx.font = `${size}px ${SERIF}`;
+  const wide = Math.max(ctx.measureText(text).width + size * 3, U * 40), high = size * 3.3;
+  const x = W / 2 - wide / 2, y = H - high - U * 2.4;
+  ctx.fillStyle = PAPER; ctx.fillRect(x, y, wide, high);
+  ctx.strokeStyle = INK; ctx.lineWidth = 1.6; ctx.strokeRect(x, y, wide, high);
+  ctx.lineWidth = .7; ctx.strokeRect(x + 4, y + 4, wide - 8, high - 8);
+  ctx.textAlign = "center";
+  ctx.fillStyle = INK; ctx.fillText(text, W / 2, y + size * 1.55);
+  ctx.fillStyle = RED; ctx.font = `italic ${size * .7}px ${SERIF}`; ctx.fillText(sub_, W / 2, y + size * 2.6);
+}
+
+// ---------------------------------------------------------------- running
+function reset() {
+  seed = Number(params.get("seed") ?? Math.floor(Math.random() * 1e9)) | 0;
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  W = window.innerWidth; H = window.innerHeight;
+  for (const c of [view, base, layer, older]) { c.width = W * DPR; c.height = H * DPR; }
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0); bctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  lctx.setTransform(DPR, 0, 0, DPR, 0, 0); octx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  U = Math.max(5, Math.min(W / 160, H / 90));
+  C = U * .75;
+  COLS = Math.ceil(W / C); ROWS = Math.ceil(H / C); N = COLS * ROWS;
+  usedNames = new Set();
+  calendar = pick(CALENDARS);
+  towns = []; roads = []; marks = []; wars = []; focus = null; nextEvent = year + 100; realms = []; owner = new Int8Array(N).fill(-1);
+  nextRealm = 1e9; ghosts = []; notes = [];
+  corner = (corner + 1 + Math.floor(Math.random() * 3)) % 4;
+  const bw = U * 34, bh = U * 16;
+  frameBox = [{ x: corner % 2 ? W - bw - U * 3 : U * 3, y: corner > 1 ? H - bh - U * 6 : U * 3, w: bw, h: bh }];
+  age = 0;
+  // every map opens somewhere in the 1400s, with some history already behind it
+  const warm = Number(params.get("warm") ?? 130);
+  year = 1400 + Math.floor(rand() * 60) - warm;
+  nextRoad = year + 30; nextRiver = year + 20; lastNews = year;
+  makeLand();
+  makeRivers();
+  seedForest();
+  engraveBase();
+  // a little history before we look
+  now = inkAt = performance.now() - 1e6;
+  for (let i = 0; i < warm; i++) { advance(); if (focus) { finish(); focus = null; } }
+  now = inkAt = performance.now();
+  notes = []; ghosts = [];
+  // the first changes come soon after the map appears
+  nextRoad = year + 12; nextRiver = year + 28;
+  wars = []; focus = null; nextEvent = year + 14;
+  foundRealms();
+  nextRealm = year + 18;
+  roads = roads.filter(r => !r.gone);
+}
+
+let before = performance.now(), owed = 0;
+function frame(t) {
+  now = t; inkAt = 0;
+  const dt = Math.min(.1, Math.max(0, t - before) / 1000);
+  before = t;
+  if (!paused) {
+    age += dt;
+    if (focus) { age = Math.min(age, life - FADE - .1); stepFocus(dt * speed); }  // never cut an event short
+    else owed += dt * .8 * speed;
+    if (age >= life + DARK) { reset(); owed = 0; }
+  }
+  view.style.opacity = Math.max(0, Math.min(1, age / FADE, (life - age) / FADE));
+  // the sheet creeps a few pixels so that no line sits on the same spot for long
+  view.style.transform = `translate(${Math.sin(t / 47000) * 4}px, ${Math.cos(t / 61000) * 3}px) scale(1.012)`;
+  while (owed >= 1 && !focus) { advance(); owed--; }
+  owed = Math.min(owed, 1);
+  draw();
+  requestAnimationFrame(frame);
+}
+
+let idleTimer, resizeTimer;
+addEventListener("mousemove", () => {
+  document.body.classList.remove("idle");
+  clearTimeout(idleTimer);
+  idleTimer = setTimeout(() => document.body.classList.add("idle"), 2000);
+});
+addEventListener("keydown", e => {
+  if (e.key === "f") document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen();
+  if (e.key === "r") { params.delete("seed"); reset(); }
+  if (e.key === " ") paused = !paused;
+  if (e.key === "ArrowUp") speed = Math.min(32, speed * 2);
+  if (e.key === "ArrowDown") speed = Math.max(.25, speed / 2);
+});
+addEventListener("resize", () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(reset, 250); });
+
+reset();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
