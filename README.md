@@ -68,7 +68,6 @@ The installer is not code-signed, so Windows may warn before running it.
 | `src/options.rs` | Settings stored in the registry |
 | `src/about.rs` | The About window |
 | `src/picture.rs` | Saves pictures of a few maps: `cargo test --release -- --ignored` |
-| `docs/prototype/map.html` | The browser sketch the screen saver grew from |
 | `assets/` | The About icon |
 
 The lettering uses Palatino Linotype, or Georgia, as installed with Windows. No font is included.
